@@ -243,6 +243,52 @@ def _linux_card_partition():
     return None
 
 
+def _linux_reader_blocks():
+    """sdX names of the Shimmer card readers (base or dock), with or without a card."""
+    out = []
+    for blk in sorted(Path("/sys/block").glob("sd*")):
+        try:
+            model = (blk / "device" / "model").read_text().strip()
+            vendor = (blk / "device" / "vendor").read_text().strip()
+        except OSError:
+            continue
+        if "HS-SD" in model or "shimm" in vendor.lower():
+            out.append(blk.name)
+    return out
+
+
+_last_rescan = {}
+
+
+def linux_rescan_readers(min_interval_s=3.0):
+    """Ask udisks2 to look at the Shimmer card readers again.
+
+    When a reader is plugged in without a card, the kernel logs "Media removed, stopped polling" and does not
+    notice a card that appears later (when the Shimmer hands it over). Block.Rescan makes it check again; it
+    needs no root (polkit allows it to the logged-in user) and changes nothing on the card."""
+    for name in _linux_reader_blocks():
+        try:
+            if int((Path("/sys/block") / name / "size").read_text().strip() or 0) > 0:
+                continue                                  # it already has a card
+        except (OSError, ValueError):
+            continue
+        if time.monotonic() - _last_rescan.get(name, -1e9) < min_interval_s:
+            continue
+        _last_rescan[name] = time.monotonic()
+        obj = f"/org/freedesktop/UDisks2/block_devices/{name}"
+        for cmd in (["gdbus", "call", "--system", "--dest", "org.freedesktop.UDisks2", "--object-path", obj,
+                     "--method", "org.freedesktop.UDisks2.Block.Rescan", "{'auth.no_user_interaction': <true>}"],
+                    ["busctl", "call", "org.freedesktop.UDisks2", obj, "org.freedesktop.UDisks2.Block", "Rescan",
+                     "a{sv}", "1", "auth.no_user_interaction", "b", "true"]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if r.returncode == 0:
+                break
+            log.info("rescan %s: %s", name, r.stderr.strip())
+
+
 def _linux_mountpoint(devnode):
     for line in Path("/proc/mounts").read_text().splitlines():
         parts = line.split()
@@ -260,6 +306,43 @@ def _windows_removable_drives() -> set:
             if ctypes.windll.kernel32.GetDriveTypeW(root) == 2:      # DRIVE_REMOVABLE
                 out.add(root)
     return out
+
+
+def linux_mount_card():
+    """(mount point, device we mounted or None) of the card in a Shimmer reader, or None if no card is there.
+    Rescans the readers first (see linux_rescan_readers) and mounts with udisks, as a normal user."""
+    dev = _linux_card_partition()
+    if dev is None:
+        linux_rescan_readers()
+        dev = _linux_card_partition()
+        if dev is None:
+            return None
+    mp = _linux_mountpoint(dev)
+    if mp is not None:
+        return mp, None
+    r = subprocess.run(["udisksctl", "mount", "--no-user-interaction", "-b", dev], capture_output=True, text=True)
+    if r.returncode != 0:
+        log.info("mount %s: %s", dev, r.stderr.strip())
+        return None
+    mp = _linux_mountpoint(dev)
+    return (mp, dev) if mp is not None else None
+
+
+def linux_unmount(dev):
+    subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", dev], capture_output=True, text=True)
+
+
+def windows_card_drives() -> list:
+    """Removable drives that look like a Shimmer card (a data folder or sdlog.cfg at the top)."""
+    import ctypes
+    old = ctypes.c_uint()
+    # an empty card reader must not pop up "There is no disk in the drive" (SEM_FAILCRITICALERRORS)
+    ctypes.windll.kernel32.SetThreadErrorMode(0x0001, ctypes.byref(old))
+    try:
+        return [Path(r) for r in sorted(_windows_removable_drives())
+                if (Path(r) / "data").is_dir() or (Path(r) / "sdlog.cfg").exists()]
+    finally:
+        ctypes.windll.kernel32.SetThreadErrorMode(old.value, None)
 
 
 class DockedCard:
@@ -293,24 +376,17 @@ class DockedCard:
                 if (Path(root) / "data").is_dir() or (Path(root) / "sdlog.cfg").exists():
                     return Path(root)
             return None
-        dev = _linux_card_partition()
-        if dev is None:
+        found = linux_mount_card()
+        if found is None:
             return None
-        mp = _linux_mountpoint(dev)
-        if mp is None:
-            r = subprocess.run(["udisksctl", "mount", "--no-user-interaction", "-b", dev],
-                               capture_output=True, text=True)
-            if r.returncode != 0:
-                log.info("mount %s: %s", dev, r.stderr.strip())
-                return None
-            mp = _linux_mountpoint(dev)
-            self._unmount = dev
+        mp, mounted_here = found
+        if mounted_here:
+            self._unmount = mounted_here
         return mp
 
     def __exit__(self, *exc):
         if self._unmount:
-            subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", self._unmount],
-                           capture_output=True, text=True)
+            linux_unmount(self._unmount)
         try:
             self.link.disconnect()
         except Exception:                             # noqa: BLE001
@@ -466,8 +542,9 @@ def build_recording(session: dict, loaded: dict, out_folder, values: str) -> Pat
         "sd": {"name": session["name"], "config_time": session["config_time"],
                "devices": {m: {k: v for k, v in dv.items() if k in ("name", "start", "stop", "problems")}
                            for m, dv in session["devices"].items()},
-               "timing": "Sample times come from each Shimmer's clock, set to this PC's time at start; the "
-                         "offset Shimmer - PC measured at start and stop is removed linearly (drift)."},
+               "timing": session.get("timing") or (
+                   "Sample times come from each Shimmer's clock, set to this PC's time at start; the "
+                   "offset Shimmer - PC measured at start and stop is removed linearly (drift).")},
     })
     with open(folder / "events.jsonl", "w", encoding="utf-8") as fh:
         for ev in session.get("keypoints", []):

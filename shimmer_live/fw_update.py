@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import serial
-from pyshimmer.uart.dock_api import ShimmerDock
 from pyshimmer.uart.dock_const import UART_COMP_SHIMMER, UART_PROP_INFOMEM, UART_SET
 
 from . import bsl
+from .base import open_dock
 
 log = logging.getLogger("shimmerlive.firmware")
 
@@ -125,13 +125,12 @@ class _Dock:
         last = None
         for _ in range(attempts):
             try:
-                self.ser = serial.Serial(port, 115200, timeout=1.0)
+                self.ser, self.dock = open_dock(port)
             except serial.SerialException as e:
                 last = e
                 time.sleep(delay)
                 continue
             try:
-                self.dock = ShimmerDock(self.ser)
                 self.mac = ":".join(f"{b:02X}" for b in self.dock.get_mac_address())
                 _hw, fw, ma, mi, rel = self.dock.get_firmware_version()
                 self.version = f"{fw.name} {ma}.{mi}.{rel}"

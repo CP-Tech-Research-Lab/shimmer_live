@@ -21,6 +21,7 @@ two ports directly.
 Everything here is read-only for the Shimmer except set_clock().
 """
 import logging
+import re
 import sys
 import threading
 import time
@@ -37,6 +38,9 @@ FT2232H_PID = 0x6010        # single Shimmer Dock
 BAUD = 115200
 SETTLE_S = 1.5
 SLOT_CHANGE_TIMEOUT_S = 10.0
+DOCK_MISSES_EMPTY = 2          # a single dock counts as empty after this many unanswered checks in a row
+DOCK_SILENT = ("no Shimmer answers in the dock: it is empty, switched off, or its battery is flat "
+               "(leave it in the dock to charge for a while)")
 BASE_MODELS = {1: ("Base15U", 15), 2: ("Base6U", 6)}
 
 
@@ -104,6 +108,21 @@ def _group_ftdi_ports(ports=None):
             for key, ps in groups.items()}
 
 
+def open_dock(port, timeout=1.0):
+    """(serial, pyshimmer ShimmerDock) on a dock UART. pyshimmer prints a warning for every port opened with a
+    read timeout, but without one a silent Shimmer would block the read forever: so the timeout is set only
+    after pyshimmer has wrapped the port (pyserial applies it to the open port)."""
+    from pyshimmer.uart.dock_api import ShimmerDock
+    ser = serial.Serial(port, BAUD, timeout=None)
+    try:
+        dock = ShimmerDock(ser)
+        ser.timeout = timeout
+    except Exception:
+        ser.close()
+        raise
+    return ser, dock
+
+
 class BaseLink:
     """Serialised access to one base: control commands and the routed Shimmer UART."""
 
@@ -111,6 +130,7 @@ class BaseLink:
         self.dev = dev
         self.lock = threading.RLock()
         self._ctl = None
+        self._dock_present, self._dock_misses = False, 0
 
     # ---- control channel ----
     def _control(self):
@@ -140,9 +160,23 @@ class BaseLink:
 
     def occupancy(self) -> list:
         if not self.dev.control_port:
-            return [True]                                   # single dock: assume docked; read tells
+            return [self._dock_occupied()]
         line = self.command("SDQ$")
         return [c == "1" for c in line[2:]]
+
+    def _dock_occupied(self) -> bool:
+        """A single dock cannot tell whether a Shimmer is in it: ask on the Shimmer UART (harmless, ~30 ms when a
+        Shimmer answers, 1 s when none does). Taken out = no answer twice in a row, so one missed reply of a busy
+        Shimmer does not make it jump out of the base and back."""
+        with self.lock:
+            try:
+                self._with_shimmer(lambda d: d.get_mac_address(), tries=1)
+                self._dock_present, self._dock_misses = True, 0
+            except IOError:
+                self._dock_misses += 1
+                if self._dock_misses >= DOCK_MISSES_EMPTY:
+                    self._dock_present = False
+            return self._dock_present
 
     def select_sd(self, slot: int) -> None:
         """Route the slot WITH its SD card: the card appears on this PC as a USB drive (~4 s).
@@ -176,17 +210,31 @@ class BaseLink:
 
     # ---- the routed Shimmer ----
     def _with_shimmer(self, fn, tries=3):
-        from pyshimmer.uart.dock_api import ShimmerDock
         last = None
-        for _ in range(tries):                               # first read after routing often fails
-            ser = serial.Serial(self.dev.shimmer_port, BAUD, timeout=1.0)
-            try:
-                return fn(ShimmerDock(ser))
-            except Exception as e:                           # noqa: BLE001 - reported to the caller
-                last = e
-            finally:
-                ser.close()
-            time.sleep(0.4)
+        # Shimmer port not known yet: try the candidates and remember the one that answers. Never a single dock's
+        # channel A (its reset lines: see _identify).
+        candidates = self.dev.ports if self.dev.control_port else self.dev.ports[1:2] or self.dev.ports
+        ports = [self.dev.shimmer_port] if self.dev.shimmer_port else list(candidates)
+        for port in ports:
+            for _ in range(tries):                           # first read after routing often fails
+                try:
+                    ser, dock = open_dock(port)
+                except (OSError, serial.SerialException) as e:
+                    last = e
+                    break
+                try:
+                    out = fn(dock)
+                    if not self.dev.shimmer_port:
+                        self.dev.shimmer_port = port
+                        log.info("%s: the Shimmer answers on %s", self.dev.label, port)
+                    return out
+                except Exception as e:                       # noqa: BLE001 - reported to the caller
+                    last = e
+                finally:
+                    ser.close()
+                time.sleep(0.4)
+        if not self.dev.control_port:
+            raise IOError(DOCK_SILENT)
         raise IOError(f"docked Shimmer did not answer ({type(last).__name__})")
 
     def read_slot(self, slot: int, occupied: bool = True) -> SlotInfo:
@@ -239,22 +287,28 @@ def _probe_control(port: str) -> str:
 
 
 def _answers_dock_protocol(port: str) -> bool:
-    from pyshimmer.uart.dock_api import ShimmerDock
     for _ in range(2):
         try:
-            with serial.Serial(port, BAUD, timeout=1.0) as s:
-                ShimmerDock(s).get_mac_address()
+            s, dock = open_dock(port)
+            with s:
+                dock.get_mac_address()
                 return True
         except Exception:                                    # noqa: BLE001
             time.sleep(0.3)
     return False
 
 
-def detect(cfg=None) -> list:
-    """Find connected bases/docks and work out their port roles (cached in the config)."""
+def detect(cfg=None, known_devices=None) -> list:
+    """Find connected bases/docks and work out their port roles (cached in the config).
+    known_devices {serial: BaseDevice}: bases already found (and maybe in use): returned as they are, without
+    probing their ports again."""
     found = []
     cache = cfg.data.setdefault("bases", {}) if cfg is not None else {}
     for (pid, sn), ports in _group_ftdi_ports().items():
+        prev = (known_devices or {}).get(sn)
+        if prev is not None and prev.ports == ports:
+            found.append(prev)
+            continue
         known = cache.get(sn, {})
         if known.get("ports") == ports and known.get("shimmer_port") in ports:
             dev = BaseDevice(known["kind"], sn, ports, known.get("control_port", ""), known["shimmer_port"],
@@ -264,6 +318,8 @@ def detect(cfg=None) -> list:
         dev = _identify(pid, sn, ports)
         if dev is not None:
             found.append(dev)
+            if not dev.shimmer_port:                          # a silent single dock: learn its port later
+                continue
             cache[sn] = {"kind": dev.kind, "ports": ports, "control_port": dev.control_port,
                          "shimmer_port": dev.shimmer_port, "slots": dev.slots, "firmware": dev.firmware}
             if cfg is not None:
@@ -308,7 +364,14 @@ def _identify(pid, sn, ports):
             log.info("found %s (%s): control %s, Shimmer UART %s", kind, sn, p, dev.shimmer_port or "?")
             return dev
         return None
-    for q in ports:                                          # single dock
-        if _answers_dock_protocol(q):
-            return BaseDevice("Dock", sn, ports, "", q, 1, "")
+    # Single dock (FT2232H): channel B, the 2nd port, is the docked Shimmer's UART. Channel A carries the Shimmer's
+    # reset/bootloader lines: merely opening it (the OS raises DTR/RTS) holds the Shimmer in reset, so it is NEVER
+    # opened. Seen on a real dock: a Shimmer probed there froze (solid blue LED) and its SD card vanished from the
+    # PC; a quick Shimmer rebooted in time to answer on channel B, a slower one was frozen again at every probe.
+    uart = ports[1] if len(ports) > 1 else ports[0]
+    # Linux/macOS name the dock "Shimmer" over USB (checked by _maybe_shimmer). Windows hides the name: there
+    # Shimmer's own serial numbers (SR + 6 characters, e.g. SR90L11R) count, other FTDI equipment only if a
+    # Shimmer answers on channel B.
+    if sys.platform != "win32" or re.fullmatch(r"SR[0-9A-Z]{6}", sn or "") or _answers_dock_protocol(uart):
+        return BaseDevice("Dock", sn, ports, "", uart, 1, "")
     return None

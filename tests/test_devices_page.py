@@ -253,15 +253,21 @@ def test_only_shimmers_found_nearby_or_docked_can_be_ticked(page, monkeypatch):
     assert cells(page)["Shimmer3-A281"][0] == "not found"
 
 
-def test_knock_order_found_then_ticked_then_longest_ago(page):
-    a, b, c, d = "AA:00:00:00:00:01", "AA:00:00:00:00:02", "AA:00:00:00:00:03", "AA:00:00:00:00:04"
+def test_knock_order_found_first_then_the_table_order_in_turn(page):
+    """Found ones are re-confirmed first; the others are checked one after the other in priority order, each
+    round carrying on after the last one checked, wrapping round."""
+    from shimmer_live import priority
+    a, b, c, d, e = (f"AA:00:00:00:00:0{i}" for i in range(1, 6))
+    page.cfg.data["priority"] = [d, a, e, c, b]
     page.nearby = {c: 1.0}
-    page.cfg.data["selected"] = [d]
-    page.last_knock = {a: 5.0, b: 2.0}
-    assert page._knock_order([a, b, c, d]) == [c, d, b, a]
-    page.checked = {d, b}                                  # d and b already checked: a goes first
-    page.last_knock = {a: 100.0, b: 90.0, d: 105.0}        # d ticked: counts as knocked at 85
-    assert page._knock_order([a, b, c, d]) == [c, a, d, b]
+    assert page._knock_order([a, b, c, d, e]) == [c, d, a, e, b]         # from the top after the page is shown
+    page._round_found = {c}
+    for mac in (c, d, a):                                               # this round had time for c, d and a
+        page._knock_result(mac, False)
+    page.nearby = {}
+    assert page._knock_order([a, b, c, d, e]) == [e, c, b, d, a]        # the next round goes on after a
+    priority.promote(page.cfg, [b])                                     # b used for live data: first
+    assert page.cfg.data["priority"][0] == b
 
 
 def test_search_pauses_while_bluetooth_is_busy(page, monkeypatch):

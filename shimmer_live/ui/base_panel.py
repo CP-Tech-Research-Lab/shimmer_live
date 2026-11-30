@@ -131,7 +131,7 @@ class BaseWatcher(QObject):
 
         def work():
             out = []
-            for dev in basemod.detect(self.cfg):
+            for dev in basemod.detect(self.cfg, {s: u.device for s, u in known.items()}):
                 old = known.get(dev.serial)
                 same = old is not None and old.device.ports == dev.ports
                 link = old.link if same else basemod.BaseLink(dev)

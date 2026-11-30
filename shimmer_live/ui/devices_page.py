@@ -9,12 +9,13 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QMessageBox,
                                QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QStyle, QStyledItemDelegate,
                                QStyleOptionViewItem, QTableWidget, QTableWidgetItem, QTabWidget, QTextBrowser, QVBoxLayout,
                                QWidget)
 
-from .. import dock_setup, labels, sdlog
+from .. import base as basemod
+from .. import dock_setup, labels, priority, sdlog
 from .. import firmware as fwmod
 from ..bt import BtDevice, PairingError
 from ..session import probe_device
@@ -36,6 +37,7 @@ ROW_H = 40
 BLUE = "#1f4e8c"
 COLS = ["Use", "Shimmer", "Where", "Firmware", "Sensors", "Rate", "Battery", "Status", ""]
 C_STATUS, C_GEAR = 7, 8
+CHECKING_BG = "#fff3c4"       # light yellow: the Shimmer the background search is checking right now
 IDLE_GREY = "#a6a6a2"         # not docked and not found nearby: switched off, far away or an old pairing
 PRESENCE_SCAN_S = 12          # each round of knocks on paired Shimmers that are not docked (Bluetooth budget)...
 PRESENCE_PAUSE_MS = 3000      # ...then a pause, so Bluetooth is free part of the time
@@ -72,6 +74,8 @@ TIPS = {
     "settings": "Firmware information and device configuration: sampling rate, sensors, ECG gains, GSR range, name.",
     "pair": "Pair this Shimmer with this computer (the PIN 1234 is entered for you), then test the connection.",
     "plugins": "Choose plugins (e.g. real-time HRV) that run in live view.",
+    "sdcard": "See what is on a Shimmer's SD card and download it (any recording, also from Consensys): a Shimmer "
+              "in the base or dock, or the micro-SD in a card reader. Nothing on the card is changed.",
     "power": "Switch this computer's Bluetooth adapter on.",
 }
 
@@ -203,6 +207,34 @@ def _button(text, tip, role=None):
     return set_role(b, role) if role else b
 
 
+class OrderTable(QTableWidget):
+    """The Shimmers table, whose rows can be dragged to change the order (priority) of the Shimmers. The drop is
+    only reported (row_dropped): the page saves the new order and redraws, Qt never moves cells itself."""
+    row_dropped = Signal(int, int, bool)             # dragged row, target row, after the target (else before)
+
+    def __init__(self, rows, cols):
+        super().__init__(rows, cols)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.CopyAction)     # Copy: the source row is never removed by Qt
+        self.setDragDropOverwriteMode(False)
+        self.setDropIndicatorShown(True)
+
+    def dropEvent(self, ev):
+        src = self.currentRow()
+        dst = self.indexAt(ev.position().toPoint()).row()
+        if dst < 0:
+            dst, after = self.rowCount() - 1, True   # below the last row
+        else:
+            after = self.dropIndicatorPosition() == QAbstractItemView.BelowItem
+        ev.setDropAction(Qt.CopyAction)
+        ev.accept()
+        if src >= 0 and src != dst:
+            self.row_dropped.emit(src, dst, after)
+
+
 class DevicesPage(QWidget):
     show_live = Signal(list)          # [(mac, name), ...]
     show_plugins = Signal()
@@ -226,7 +258,9 @@ class DevicesPage(QWidget):
         self.nearby = {}                       # mac -> time.monotonic() of its last answer
         self.misses = {}                       # mac -> knocks in a row without answer
         self.checked = set()                   # macs knocked at least once since the page was shown
-        self.last_knock = {}                   # mac -> time.monotonic() of its last knock (rotation)
+        self.last_knock = {}                   # mac -> time.monotonic() of its last knock
+        self._last_turn = None                 # the last not-found Shimmer checked: the next round goes on after it
+        self._round_found = set()              # found ones at the start of this round (re-confirmed first)
         self._presence_running = False
         self._shown = False
         self._presence_timer = QTimer(self, singleShot=True, timeout=self._presence_scan)
@@ -294,13 +328,18 @@ class DevicesPage(QWidget):
         self.activity_bar.setTextVisible(False)
         self.activity_bar.setFixedSize(90, 10)
         self.activity_label = set_role(QLabel(""), "muted")
-        self.activity_label.setToolTip("While this page is open the app checks, one after the other, which paired "
-                                       "Shimmers are switched on nearby, and looks for Shimmers not paired yet. "
-                                       "A switched-off Shimmer takes ~5 s to check.")
+        self.activity_label.setToolTip("While this page is open the app checks, one after the other in the order "
+                                       "of the table, which paired Shimmers are switched on nearby, and looks for "
+                                       "Shimmers not paired yet. A switched-off Shimmer takes ~5 s to check.\n"
+                                       "Drag a row up or down to change the order. Shimmers you use for live data "
+                                       "or an SD recording move to the top by themselves.")
         act.addWidget(self.activity_bar)
         act.addWidget(self.activity_label, 1)
         card.body.addLayout(act)
-        self.table = QTableWidget(0, len(COLS))
+        self.table = OrderTable(0, len(COLS))
+        self.table.row_dropped.connect(self._row_dropped)
+        self.table.setToolTip("Drag a Shimmer up or down to change the order in which they are checked. "
+                              "The ones you use move to the top by themselves.")
         self.table.setHorizontalHeaderLabels(COLS)
         self.table.verticalHeader().setVisible(False)
         style_table(self.table, ROW_H)
@@ -346,7 +385,9 @@ class DevicesPage(QWidget):
         self.btn_fw.clicked.connect(self._update_firmware)
         # Two rows, so the page fits narrow screens (1440 px logical at 2x scaling): managing Shimmers
         # above, starting an acquisition below on the right.
-        for b in (self.btn_setup, self.btn_forget, self.btn_fw):
+        self.btn_sdcard = _button("SD cards…", TIPS["sdcard"])
+        self.btn_sdcard.clicked.connect(self._open_sd_cards)
+        for b in (self.btn_setup, self.btn_forget, self.btn_fw, self.btn_sdcard):
             acts.addWidget(b)
         acts.addStretch(1)
         self.btn_sd = _button("Record on SD cards…", TIPS["sd"])
@@ -394,6 +435,7 @@ class DevicesPage(QWidget):
         self.base.rescan()
         self.refresh()
         self.checked = set()                 # check every Shimmer again, and look for new ones, right away
+        self._last_turn = None               # from the top of the list
         self._last_discover = 0.0
         if not self._presence_running:
             self._presence_next(300)
@@ -449,8 +491,10 @@ class DevicesPage(QWidget):
         for r in rows.values():
             r.group = self._group(r)
         names = list(GROUPS)
+        rank = {m: i for i, m in enumerate(priority.order(self.cfg, [r.mac for r in rows.values() if r.mac],
+                                                          {r.mac: r.name for r in rows.values()}))}
         data = sorted(rows.values(), key=lambda r: (names.index(r.group), order.get(r.mac or f"{r.base}/{r.slot}", 0),
-                                                    r.name.lower()))
+                                                    rank.get(r.mac, len(rank)), r.name.lower()))
         out = []
         for g in names:
             members = [r for r in data if r.group == g]
@@ -482,6 +526,8 @@ class DevicesPage(QWidget):
         if res:
             return res[1], {"busy": BLUE, dock_setup.READY: GOOD, dock_setup.PROBLEM: CRITICAL}.get(res[0], MUTED)
         if r.docked_error:
+            if r.docked_error == basemod.DOCK_SILENT:
+                return r.docked_error, CRITICAL
             return "could not read it over USB: push it back into the slot", CRITICAL
         if r.slot and not r.can_stream:
             return "⚠ can't stream (SDLog firmware: update it with 'Update firmware…')", CRITICAL
@@ -512,12 +558,12 @@ class DevicesPage(QWidget):
             self._presence_timer.start(ms)
 
     def _knock_order(self, macs):
-        """Found ones first (confirm they are still on, ~1 s each), then the ones not checked yet since the page
-        was shown, then the rest by the time of their last knock, oldest first; ticked ones count as knocked
-        TICKED_HEAD_START_S earlier, so they come round more often without starving the others."""
-        ticked = set(self.cfg.data.get("selected", []))
-        return sorted(macs, key=lambda m: (m not in self.nearby, m in self.checked,
-                                           self.last_knock.get(m, 0.0) - (TICKED_HEAD_START_S if m in ticked else 0)))
+        """The found ones first (a quick check that they are still on, ~1 s each, so they stay usable), then the
+        others one after the other in the order of the table (your priority), each round carrying on where the
+        last one stopped: a round has time for only a few switched-off Shimmers (~5 s each)."""
+        ordered = priority.order(self.cfg, macs, {m: self._name_of(m) for m in macs})
+        found = [m for m in ordered if m in self.nearby]
+        return found + [m for m in priority.rotation(ordered, self._last_turn) if m not in self.nearby]
 
     def _presence_scan(self):
         """One round: a short discovery for Shimmers not paired yet (every DISCOVER_EVERY_S), otherwise knocks on
@@ -541,6 +587,7 @@ class DevicesPage(QWidget):
         self._presence_running = True
         stop = self._presence_should_stop
         self._knock_queue = list(want)
+        self._round_found = {m for m in want if m in self.nearby}
         self._set_activity("knock")
 
         def work():
@@ -598,8 +645,10 @@ class DevicesPage(QWidget):
         return [r for r in self.rows if not r.header and r.paired and not r.slot and r.mac]
 
     def _set_activity(self, what):
-        self._activity = what
+        was, self._activity = self._activity, what
         self._update_activity()
+        if (was == "knock") != (what == "knock") and self.rows:
+            self._render_table()                       # the yellow row of the Shimmer being checked: on / off
 
     def _update_activity(self):
         """The line above the table: what the background search is doing, so you know whether to wait."""
@@ -658,6 +707,8 @@ class DevicesPage(QWidget):
         now = time.monotonic()
         self.checked.add(mac)
         self.last_knock[mac] = now
+        if mac not in self._round_found:
+            self._last_turn = mac
         if ok:
             if mac not in self.nearby:
                 log.info("%s is switched on nearby", self._name_of(mac))
@@ -786,11 +837,12 @@ class DevicesPage(QWidget):
             last = (self.cfg.device(r.mac).get("last_check") or {}).get("when") if r.mac else None
             st.setToolTip(text + (f"\nlast reading: {_local_time(last)}" if last else ""))
             t.setItem(i, C_STATUS, st)
-            idle = self._is_idle(r)
+            checking = self._checking_now(r)
+            idle = self._is_idle(r) and not checking
             for c in range(C_GEAR):
                 it = t.item(i, c)
                 if it is not None:
-                    it.setBackground(QColor(GROUPS[r.group][3]))
+                    it.setBackground(QColor(CHECKING_BG if checking else GROUPS[r.group][3]))
                     if idle:                         # switched off or away: keep it out of the way
                         it.setForeground(QColor(IDLE_GREY))
             if idle:
@@ -836,9 +888,13 @@ class DevicesPage(QWidget):
             return "not docked"
         if self._present(r):
             return "nearby"
-        if self._knock_queue and self._knock_queue[0] == r.mac and self._activity == "knock":
+        if self._checking_now(r):
             return "checking…"
         return "waiting…" if r.mac not in self.checked else "not found"
+
+    def _checking_now(self, r: Row) -> bool:
+        """The background search is checking this Shimmer right now (its row is shown in yellow)."""
+        return bool(r.mac) and self._activity == "knock" and bool(self._knock_queue) and self._knock_queue[0] == r.mac
 
     def _where_tip(self, r: Row, unknown: bool) -> str:
         if r.slot:
@@ -915,6 +971,10 @@ class DevicesPage(QWidget):
             return None
         r = self.rows[rows[0]]
         return r if r.slot and r.mac and r.mac not in self._sd_macs else None
+
+    def _open_sd_cards(self):
+        from .sd_browser import SdBrowserDialog
+        SdBrowserDialog(self, self.cfg, self.base).exec()
 
     def _update_firmware(self):
         r = self._firmware_target()
@@ -1036,7 +1096,31 @@ class DevicesPage(QWidget):
             return
         dlg = StartSdDialog(self, [n for _, n in devs])
         if dlg.exec():
+            self._used([m for m, _ in devs])
             self.start_sd.emit(dlg.session_name(), devs)
+
+    def _used(self, macs):
+        """Shimmers just used for live data or an SD recording: to the top of the list."""
+        priority.promote(self.cfg, macs)
+        self._render_all()
+
+    def _row_dropped(self, src, dst, after):
+        """A row was dragged onto another: save the new order. A group title as target means: first of that
+        group. Rows stay in the group that says what you can do with them; the order is within the groups and
+        decides the order of the checks."""
+        if not (0 <= src < len(self.rows) and 0 <= dst < len(self.rows)) or not self.rows[src].mac:
+            return
+        if self.rows[dst].header:
+            nxt = next((r for r in self.rows[dst + 1:] if not r.header and r.mac), None)
+            target, after = (nxt.mac if nxt else None), False
+        else:
+            target = self.rows[dst].mac
+        if not target:
+            return
+        shown = [r.mac for r in self.rows if not r.header and r.mac]
+        priority.move(self.cfg, shown, self.rows[src].mac, target, after)
+        log.info("order: %s moved %s %s", self.rows[src].name, "after" if after else "before", self._name_of(target))
+        self._render_all()
 
     def _ask_pin(self, device_name):
         """Ask the user for a PIN (only used if the standard Shimmer PIN 1234 was refused)."""
@@ -1098,6 +1182,7 @@ class DevicesPage(QWidget):
         self._shown = True
         self._read_timer.start()
         self.checked = set()                 # "waiting…" again until each has been checked after coming back
+        self._last_turn = None               # from the top of the list: the Shimmers you use most first
         self._presence_next(300)
 
     def hideEvent(self, ev):
@@ -1138,4 +1223,5 @@ class DevicesPage(QWidget):
             if box.clickedButton() is not first:
                 return
             devs = devs[:limit]
+        self._used([m for m, _ in devs])
         self.show_live.emit(devs)

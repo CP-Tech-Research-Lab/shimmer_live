@@ -206,3 +206,111 @@ def test_empty_slots_are_skipped(tmp_path, probe):
     res = dock_setup.setup_all(FakeLink(), [SlotInfo(1, False), slot(slot=2)], FakeBackend(),
                                Config(tmp_path / "c.json"), ask_user=lambda n: None)
     assert [r.slot for r in res] == [2]
+
+
+# ---------------------------------------------------------------- single dock with a silent Shimmer
+
+def _dock_ports(sn="SR90L11R", windows=False):
+    from shimmer_live.base import FT2232H_PID
+    if windows:
+        return [SimpleNamespace(vid=FTDI_VID, pid=FT2232H_PID, serial_number=sn + c, location=None, device=f"COM{5 + i}",
+                                manufacturer="FTDI", product=None, description="USB Serial Port")
+                for i, c in enumerate("AB")]
+    return [SimpleNamespace(vid=FTDI_VID, pid=FT2232H_PID, serial_number=sn, location=f"3-2.3:1.{i}",
+                            device=f"/dev/ttyUSB{i}", manufacturer="Shimmer", product="SHIMMER USB READER",
+                            description="SHIMMER USB READER") for i in range(2)]
+
+
+@pytest.mark.parametrize("platform,sn,answers,found", [("linux", "SR90L11R", False, True),
+                                                        ("win32", "SR90L11R", False, True),
+                                                        ("win32", "FT4XK2QZ", False, False),
+                                                        ("win32", "FT4XK2QZ", True, True)])
+def test_single_dock_shown_and_its_reset_channel_never_opened(monkeypatch, platform, sn, answers, found):
+    """A dock whose Shimmer does not answer (empty, off, flat) is still a connected dock. Its Shimmer UART is
+    channel B; channel A (the Shimmer's reset lines) is never opened: that froze a docked Shimmer on real hardware.
+    On Windows, where FTDI hides the name, other FTDI equipment counts only if a Shimmer answers on channel B."""
+    monkeypatch.setattr(base.sys, "platform", platform)
+    ports = _dock_ports(sn, windows=platform == "win32")
+    monkeypatch.setattr(base.list_ports, "comports", lambda: ports)
+    probed = []
+    monkeypatch.setattr(base, "_answers_dock_protocol", lambda p: probed.append(p) or answers)
+    opened = []
+    monkeypatch.setattr(base.serial, "Serial", lambda port, *a, **k: opened.append(port) or (_ for _ in ()).throw(
+        AssertionError("no port may be opened directly")))
+    devs = base.detect()
+    assert [(d.kind, d.serial, d.shimmer_port) for d in devs] == ([("Dock", sn, ports[1].device)] if found else [])
+    assert ports[0].device not in probed and opened == []
+
+
+def test_dock_is_cached_and_known_dock_is_not_probed_again(monkeypatch, tmp_path):
+    monkeypatch.setattr(base.sys, "platform", "linux")
+    monkeypatch.setattr(base.list_ports, "comports", lambda: _dock_ports())
+    probes = []
+    monkeypatch.setattr(base, "_answers_dock_protocol", lambda p: probes.append(p) or False)
+    cfg = Config(tmp_path / "cfg.json")
+    (dev,) = base.detect(cfg)
+    assert cfg.data["bases"]["SR90L11R"]["shimmer_port"] == "/dev/ttyUSB1"
+    assert base.detect(cfg, {"SR90L11R": dev}) == [dev] and probes == []
+
+
+def test_dock_read_never_opens_channel_a(monkeypatch):
+    opened = []
+    monkeypatch.setattr(base.serial, "Serial", lambda port, *a, **k: opened.append(port) or (_ for _ in ()).throw(
+        OSError("silent")))
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
+    dev = BaseDevice("Dock", "SR90L11R", ["/dev/ttyUSB0", "/dev/ttyUSB1"], "", "", 1)
+    assert BaseLink(dev).read_slot(1).error == base.DOCK_SILENT
+    assert "/dev/ttyUSB0" not in opened
+
+
+class SilentThenAnswering:
+    """The dock's two ports: only `answering` speaks the dock protocol."""
+
+    def __init__(self, answering):
+        self.answering, self.opened = answering, []
+
+    def __call__(self, port, *a, **k):
+        self.opened.append(port)
+        return SimpleNamespace(port=port, close=lambda: None)
+
+
+def test_dock_learns_which_port_its_shimmer_answers_on(monkeypatch):
+    ports = SilentThenAnswering("/dev/ttyUSB1")
+    monkeypatch.setattr(base.serial, "Serial", ports)
+    monkeypatch.setattr(base.time, "sleep", lambda s: None)
+
+    class Dock:
+        def __init__(self, ser):
+            if ser.port != ports.answering:
+                raise TimeoutError("silent")
+
+        def get_mac_address(self):
+            return bytes.fromhex("D8478F04BCCE")
+
+        def get_firmware_version(self):
+            return (3, SimpleNamespace(name="LogAndStream"), 1, 1, 9)
+    import pyshimmer.uart.dock_api as dock_api
+    monkeypatch.setattr(dock_api, "ShimmerDock", Dock)
+    dev = BaseDevice("Dock", "SR90L11R", ["/dev/ttyUSB0", "/dev/ttyUSB1"], "", "", 1)
+    info = BaseLink(dev).read_slot(1)
+    assert (info.mac, info.firmware, info.error) == ("D8:47:8F:04:BC:CE", "LogAndStream 1.1.9", "")
+    assert dev.shimmer_port == "/dev/ttyUSB1"
+    ports.answering = None                                   # now the Shimmer goes quiet (battery flat)
+    info = BaseLink(dev).read_slot(1)
+    assert info.error == base.DOCK_SILENT
+
+
+def test_single_dock_notices_shimmer_taken_out_and_put_back(monkeypatch):
+    """A single dock has no occupancy sensor: the Shimmer UART is asked; two unanswered checks in a row = empty."""
+    answers = []
+    link = BaseLink(BaseDevice("Dock", "SR90L11R", ["/dev/ttyUSB0", "/dev/ttyUSB1"], "", "/dev/ttyUSB1", 1))
+
+    def with_shimmer(fn, tries=3):
+        if not answers.pop(0):
+            raise IOError(base.DOCK_SILENT)
+        return b"\x00" * 6
+    monkeypatch.setattr(link, "_with_shimmer", with_shimmer)
+    answers += [False]
+    assert link.occupancy() == [False]                       # empty from the start: shown empty at once
+    answers += [True, False, False, False, True]
+    assert [link.occupancy()[0] for _ in range(5)] == [True, True, False, False, True]
