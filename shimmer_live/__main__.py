@@ -36,6 +36,11 @@ def smoke_test(win) -> int:
     if not LOGO_SVG.exists():
         problems.append(f"logo missing: {LOGO_SVG}")
     import scipy.signal  # noqa: F401  (HRV)
+    try:
+        import ssl
+        ssl.create_default_context()            # the update check needs HTTPS
+    except Exception as e:                      # noqa: BLE001
+        problems.append(f"ssl (update check): {e}")
     report = "\n".join(["SMOKE TEST " + ("OK" if not problems else "FAILED"), f"plugins: {ids}"] + problems)
     path = os.environ.get("SHIMMER_LIVE_SMOKE_TEST", "")
     if path not in ("", "1"):
@@ -46,6 +51,9 @@ def smoke_test(win) -> int:
 
 
 def main():
+    from . import updater
+    if updater.FINISH_FLAG in sys.argv[1:2]:          # a new version finishing its own installation
+        sys.exit(updater.finish_main(sys.argv[1:]))
     logger = logging.getLogger("shimmerlive")
     logger.setLevel(logging.INFO)
     fh = logging.handlers.RotatingFileHandler(config_dir() / "shimmer_live.log", maxBytes=2_000_000,

@@ -20,6 +20,7 @@ from ..bt import BtDevice, PairingError
 from ..session import probe_device
 from .base_panel import BaseWatcher
 from .branding import BrandHeader
+from .update_dialog import VersionButton
 from .common import (CRITICAL, GOOD, MUTED, WARNING, Banner, Card, StatusPill, divider, run_bg, set_role,
                      style_table, ui_call)
 from .device_settings import DeviceSettingsDialog
@@ -244,6 +245,8 @@ class DevicesPage(QWidget):
         self.btn_plugins = _button("Plugins…", TIPS["plugins"])
         self.btn_plugins.clicked.connect(self.show_plugins.emit)
         head.addWidget(self.btn_plugins, 0, Qt.AlignVCenter)
+        self.btn_version = VersionButton()
+        head.addWidget(self.btn_version, 0, Qt.AlignVCenter)
         root.addLayout(head)
         root.addWidget(divider())
         split = QSplitter(Qt.Horizontal)

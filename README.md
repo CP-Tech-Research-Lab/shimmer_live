@@ -71,6 +71,8 @@ Both work during live and SD recordings, and the time is taken when the message 
 - **Linux:** `./run_linux.sh`
 - **Windows:** double-click `run_windows.bat`. It needs Python 3.11+ from python.org, with "Add to PATH" or the `py` launcher. See [Windows installation and troubleshooting](WINDOWS.md).
 
+**Updating.** The version is shown at the top right of the start page. When a newer version is released on GitHub, that button becomes **Update to v…**: it shows what is new and, with **Install and restart**, downloads the new version, installs it in the same folder and restarts the app. This works for the Windows zip, and for a source folder on Linux or Windows (your `.venv` and own files are kept, and changed requirements are installed at the next start). A git clone is fast-forwarded to the new tag if it has no local changes. Click the version to check again. If an update fails, details are in `update.log` in the app's settings folder.
+
 The first run creates `.venv` and installs `requirements.txt`. The Windows launcher validates installation, retries incomplete setup and notices requirement changes; `setup_windows.bat --repair` reruns installation and checks. Each PC creates its own environment. After that you can also start the app with `python -m shimmer_live` from inside the venv.
 
 ## Using it

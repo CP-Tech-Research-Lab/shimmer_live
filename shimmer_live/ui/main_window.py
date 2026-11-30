@@ -1,6 +1,7 @@
 """Main window: devices page and live page in a stack."""
 import concurrent.futures
 import logging
+import os
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
@@ -8,7 +9,7 @@ from PySide6.QtWidgets import QMainWindow, QMessageBox, QStackedWidget
 
 from .. import export
 from .. import keypoints as kpmod
-from .. import kp_server, sdlog
+from .. import __version__, kp_server, sdlog, updater
 from ..bt import BackendUnavailable, get_backend
 from .devices_page import DevicesPage
 from .branding import APP_NAME, lab_name
@@ -18,6 +19,7 @@ from .dialogs import SaveRecordingDialog
 from .icons import app_icon
 from .live_page import LivePage
 from .plugins_page import PluginsPage
+from .update_dialog import UpdateDialog
 from .sd_page import SdPage
 
 log = logging.getLogger("shimmerlive.main")
@@ -27,7 +29,7 @@ class MainWindow(QMainWindow):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
-        self.setWindowTitle(f"{lab_name()} — {APP_NAME}")
+        self.setWindowTitle(f"{lab_name()} — {APP_NAME} {__version__}")
         self.setWindowIcon(app_icon())
         fit_to_screen(self, 1480, 940)
         try:
@@ -59,6 +61,10 @@ class MainWindow(QMainWindow):
         self.app_plugins.sync(self.plugins.enabled_entries())
         self.plugins.changed.connect(lambda: self.app_plugins.sync(self.plugins.enabled_entries()))
         QTimer.singleShot(500, self._recover_unsaved)
+        self.devices.btn_version.update_clicked.connect(self._update)
+        if not os.environ.get("SHIMMER_LIVE_SMOKE_TEST") and not os.environ.get("SHIMMER_LIVE_NO_UPDATE_CHECK"):
+            updater.cleanup_staging()                          # what the last update left behind
+            QTimer.singleShot(3000, self.devices.btn_version.check)
         full = QShortcut(QKeySequence(Qt.Key_F11), self)
         full.activated.connect(lambda: self.showMaximized() if self.isFullScreen() else self.showFullScreen())
 
@@ -111,6 +117,28 @@ class MainWindow(QMainWindow):
                                     f"{folder.name.lstrip('.').removesuffix('.partial')}\n\nRecover and save it now?"
                                     ) == QMessageBox.Yes:
                 SaveRecordingDialog(self, folder, recovered=True).exec()
+
+    def _update(self, release):
+        """Install a newer release: stage it, start the helper, close (the helper restarts the app)."""
+        busy = ("a live recording is running" if self.live.recording else
+                "live view is still connected" if self.live.recorder is not None or self.stack.currentWidget()
+                is self.live else
+                "Shimmers are being set up in the base" if self.devices.base.setting_up else "")
+        if busy:
+            QMessageBox.information(self, "Update later", f"Shimmer Live cannot update now: {busy}.")
+            return
+        dlg = UpdateDialog(self, release)
+        dlg.exec()
+        if not dlg.staged:
+            return
+        try:
+            updater.launch_helper(dlg.inst, dlg.tree)
+        except OSError as e:
+            log.exception("could not start the update helper")
+            QMessageBox.warning(self, "Update failed", f"Could not start the installer: {e}")
+            return
+        log.info("closing for the update to %s", release.tag)
+        self.close()
 
     def _open_live(self, devices):
         log.info("live view: %s", ", ".join(n for _, n in devices))

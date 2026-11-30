@@ -52,6 +52,28 @@ jobs:
           if (-not (Test-Path smoke_test.txt)) { throw "the built app did not write a self-test report" }
           Get-Content smoke_test.txt
           if ((Get-Content smoke_test.txt -First 1) -ne 'SMOKE TEST OK') { throw "the built app did not pass its self-test" }
+      - name: Test the self-update (the new .exe installs itself over an older copy, then restarts it)
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+          SHIMMER_LIVE_SMOKE_TEST: ${{ github.workspace }}\update_smoke.txt
+          APPDATA: ${{ runner.temp }}\appdata
+        run: |
+          $installed = Join-Path $env:RUNNER_TEMP "installed"
+          Copy-Item -Recurse dist\ShimmerLive $installed
+          Set-Content (Join-Path $installed "_internal\stale.dll") "left over from the old version"
+          # stands in for the running old app: the helper must wait until it has closed
+          $old = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep 4' -PassThru -WindowStyle Hidden
+          $helper = Start-Process -FilePath dist\ShimmerLive\ShimmerLive.exe -PassThru -Wait -ArgumentList `
+            '--finish-update','--pid',$old.Id,'--mode','exe','--dest',$installed,'--no-venv','--src',"$pwd\dist\ShimmerLive"
+          Get-Content "$env:APPDATA\ShimmerLive\update.log" -ErrorAction SilentlyContinue
+          if ($helper.ExitCode -ne 0) { throw "the update helper failed (exit code $($helper.ExitCode))" }
+          if (-not $old.HasExited) { throw "the update helper did not wait for the old app to close" }
+          if (Test-Path (Join-Path $installed "_internal\stale.dll")) { throw "a file of the old version was left behind" }
+          for ($i = 0; $i -lt 120 -and -not (Test-Path update_smoke.txt); $i++) { Start-Sleep -Milliseconds 500 }
+          if (-not (Test-Path update_smoke.txt)) { throw "the updated app was not restarted" }
+          Get-Content update_smoke.txt
+          if ((Get-Content update_smoke.txt -First 1) -ne 'SMOKE TEST OK') { throw "the updated app did not pass its self-test" }
       - name: Record bundled package versions
         run: python -m pip freeze | Out-File -Encoding utf8 dist/ShimmerLive/build-packages.txt
       - name: Zip
